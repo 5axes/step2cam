@@ -161,7 +161,7 @@ cargo test --release --workspace --manifest-path rust/Cargo.toml
 npm ci --ignore-scripts && node tests/report.mjs && node tests/post.mjs
 ```
 
-[docs/plan-format.md#tests](docs/plan-format.md#tests) says what each suite covers. The hand-run
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). [docs/plan-format.md#tests](docs/plan-format.md#tests) says what each suite covers. The hand-run
 100-part benchmark is in [tools/benchmark](tools/benchmark/README.md). How AI agents work on this
 project is in [docs/agents.md](docs/agents.md).
 
