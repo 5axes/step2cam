@@ -12,6 +12,10 @@ use std::collections::HashMap;
 /// Twice a triangle's area (mm²) at or below which camlib's surface mesh calls it degenerate, at
 /// the tolerance of 1e-5 mm that the job gives it.
 const NO_AREA: f64 = 1e-10;
+/// The flat-area region is the part's shadow offset by the cutter, and that offset leaves specks of a few
+/// microns where fillets meet. camlib drops a speck below the area its tolerance sets and now refuses one above
+/// it, so this is coarser than the drilling tolerance.
+const FLATS_TOLERANCE: f64 = 5e-4;
 /// Thread milling passes, unless the tool says otherwise: the thread depth in two radial steps,
 /// then one spring pass at full depth.
 const RADIAL_PASSES: u64 = 2;
@@ -532,8 +536,13 @@ fn flats<'a>(cx: &mut SetupCut<'a>, floor_z: f64, technology: Technology, op_id:
         "kind": "flat", "id": op_id, "tool": id(s), "surface": surface(rough)?,
         "floor_z_mm": floor_z, "stepover_mm": stepover, "clearance_z_mm": cx.clearance,
         "retract_z_mm": cx.retract, "feed_z_mm": cx.retract,
+        // The roughing before it leaves its floor allowance standing, and camlib does not plunge a flat end
+        // mill into stock: it ramps down along the run, at the roughing's entry angle.
+        // A run shorter than one leg of that ramp is ramped back and forth over spans of at least a cutter diameter.
+        "entry": {"kind": "ramp", "angle_rad": ENTRY_ANGLE_DEG.to_radians(), "min_length_mm": num(s, "diameter")?},
     });
     cutting(&mut out, s, true)?;
+    out["tolerance_mm"] = json!(FLATS_TOLERANCE);
     Ok(Some((out, spec)))
 }
 
