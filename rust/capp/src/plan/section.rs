@@ -75,8 +75,15 @@ pub(super) fn reversed(chain: &[Cut]) -> Vec<Cut> {
 }
 
 /// Whether `p` is inside the loop: an odd count of its edges along +X from it.
+///
+/// A vertex level with `p` counts as below it. "Level" is within `LEVEL`, not exactly: a loop's
+/// segments come from different triangles, so two that meet at a vertex can differ by a few last
+/// bits (38.1 and 38.10000000000001), and a ray cast level with that vertex (a probe on a symmetry
+/// line) would otherwise pass between them and count neither.
 pub(super) fn contains(chain: &[Cut], p: (f64, f64)) -> bool {
-    chain.iter().filter(|c| (c.0.1 > p.1) != (c.1.1 > p.1) && p.0 < c.0.0 + (p.1 - c.0.1) / (c.1.1 - c.0.1) * (c.1.0 - c.0.0)).count() % 2 == 1
+    const LEVEL: f64 = 1e-9;
+    let above = |y: f64| y > p.1 + LEVEL;
+    chain.iter().filter(|c| above(c.0.1) != above(c.1.1) && p.0 < c.0.0 + (p.1 - c.0.1) / (c.1.1 - c.0.1) * (c.1.0 - c.0.0)).count() % 2 == 1
 }
 
 /// A loop as camlib's boundary, with its true lines and arcs: [x, y, bulge to the next vertex].
