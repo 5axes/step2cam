@@ -49,6 +49,23 @@ const SETUPS: [(&str, V3, Rows); 6] = [
     ("left", [1., 0., 0.], [[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]),
     ("right", [-1., 0., 0.], [[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]]),
 ];
+/// A main direction's frame for flip-and-face: the rows turning the model into that direction's
+/// setup frame, the opposite direction's id, and the signs the flip applies to the setup axes
+/// (two are -1: the flip turns the part over about the other axis, as the table's opposite does).
+pub(crate) struct DirectionFrame {
+    pub rows: [[f64; 3]; 3],
+    pub opposite: &'static str,
+    pub flip: [f64; 3],
+}
+
+pub(crate) fn direction_frame(name: &str) -> Option<DirectionFrame> {
+    let (_, dir, rows) = SETUPS.iter().find(|s| s.0 == name)?;
+    let (opposite, _, back) = SETUPS.iter().find(|s| (0..3).all(|i| (s.1[i] + dir[i]).abs() < 1e-9))?;
+    // flip = back · rowsᵀ, which is diagonal for each pair in the table.
+    let flip = std::array::from_fn(|i| (0..3).map(|j| back[i][j] * rows[i][j]).sum());
+    Some(DirectionFrame { rows: *rows, opposite, flip })
+}
+
 /// An axis counts as along a setup direction within this (cosine); oblique holes are skipped.
 const AXIS_TOLERANCE: f64 = 1e-6;
 /// Mesh points this close to a level count as on it (mm).
@@ -620,6 +637,26 @@ pub fn build(analysis: &Value, mesh: Option<&Value>, options: &Options) -> Resul
 #[cfg(test)]
 mod direction_tests {
     use super::*;
+
+    /// Flip-and-face turns a part over about one horizontal axis of its main frame: the opposite
+    /// direction's rows are the main rows with two axes negated, and Z is always one of them.
+    #[test]
+    fn every_direction_flips_about_one_horizontal_axis_to_its_opposite() {
+        for (name, _, rows) in SETUPS {
+            let frame = direction_frame(name).unwrap();
+            let (_, _, back) = SETUPS.iter().find(|s| s.0 == frame.opposite).unwrap();
+            for i in 0..3 {
+                assert_eq!(frame.rows[i], rows[i]);
+                for j in 0..3 {
+                    assert_eq!(frame.flip[i] * rows[i][j], back[i][j], "{name} row {i}");
+                }
+            }
+            assert_eq!(frame.flip[2], -1., "{name}");
+            assert_eq!(frame.flip.iter().filter(|f| **f < 0.).count(), 2, "{name}");
+            assert_eq!(direction_frame(frame.opposite).unwrap().opposite, name);
+        }
+        assert!(direction_frame("sideways").is_none());
+    }
 
     fn hole(axis: [f64; 3], through: bool, counterbored: bool) -> Value {
         let mut record = json!({"axis": axis, "location": [0., 0., 0.], "diameter": 6., "depth": 10., "bottom": if through { "through" } else { "blind" }});
