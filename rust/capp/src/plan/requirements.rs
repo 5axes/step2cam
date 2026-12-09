@@ -1,5 +1,5 @@
 //! What the drawing asks for that the plan does not do: one warning per requirement in Specify's
-//! answers that no rule acts on. The material, threads and clearance holes are acted on; datums
+//! answers that no rule acts on. The material, threads, clearance holes and fits on reamed holes are acted on; datums
 //! and how holes are located are choices, not requirements. Answers to questions specify-pmi did
 //! not ask, given the other answers, write nothing on the drawing and are not warned of.
 
@@ -29,7 +29,7 @@ fn named(features: &[Value], id: &str) -> (String, Vec<String>) {
 }
 
 /// Warns, under `requirement.not_acted_on`, of each requirement the plan does not act on.
-pub(super) fn not_acted_on(analysis: &Value, trace: &mut Trace) {
+pub(super) fn not_acted_on(analysis: &Value, reamed: &HashSet<String>, trace: &mut Trace) {
     const RULE: &str = "requirement.not_acted_on";
     let answers = &super::answers::answers(analysis);
     let Some(all) = answers.as_object() else { return };
@@ -82,7 +82,15 @@ pub(super) fn not_acted_on(analysis: &Value, trace: &mut Trace) {
             _ => continue,
         };
         let (kind, spec) = value.split_once(':').unwrap_or(("fit", value));
-        let (on, ids) = named(features, target);
+        let (mut on, mut ids) = named(features, target);
+        // Reamed holes are acted on (resolving the tools warns instead when they cannot be):
+        // the warning names only the holes of a pattern that are not.
+        if kind == "fit" && on_hole && ids.iter().any(|id| reamed.contains(id)) {
+            ids.retain(|id| !reamed.contains(id));
+            if ids.is_empty() { continue; }
+            let blind = if ids.len() == 1 { "hole" } else { "holes" };
+            on = format!("{on} ({} {blind} blind or threaded, so not reamed: {})", ids.len(), ids.join(", "));
+        }
         let says = match kind {
             // Acted on: threaded, or cut to the drawn clearance size.
             "tapped" | "clearance" if on_hole => continue,

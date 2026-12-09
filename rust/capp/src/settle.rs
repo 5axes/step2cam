@@ -6,7 +6,7 @@
 //! tool (`tool`); one no tool cuts is taken out and its features say why. [`resolve`] alone leaves
 //! it in place and says why it has none (`tool_note`, null when nothing needs saying).
 use crate::kind::{OpId, OpKind, OpRef};
-use crate::model::{Considered, Cut, Exclusion, Holes, Notch, Operation, Plan, Roughing, Setup, Slot, VChannel, WallFinish};
+use crate::model::{self, Considered, Cut, Exclusion, Holes, Notch, Operation, Plan, Roughing, Setup, Slot, VChannel, WallFinish};
 use crate::plan::{r, show};
 use crate::resources::{Library, id, num};
 use crate::trace::{Trace, because_op};
@@ -51,7 +51,12 @@ pub fn finish_plan(plan: &mut Plan, library: &Value, exclusions: &[Exclusion]) -
 fn finish_with(plan: &mut Plan, library: &Value, exclusions: &[Exclusion], trace: &mut Trace) -> Result<(), String> {
     crate::machines::place_with(plan, library, trace);
     settle_with(plan, library, trace)?;
-    crate::spots::create_with(plan, &Library::new(library)?, trace)?;
+    // Fitted holes take their reamer's pilot size before spots are made for them.
+    let tools = Library::new(library)?;
+    for setup in &mut plan.setups {
+        pilot_holes(setup, &tools, trace)?;
+    }
+    crate::spots::create_with(plan, &tools, trace)?;
     for exclusion in exclusions {
         let operation = &exclusion.operation.to_string();
         let id = &unfinished_id(plan, library, trace, &exclusion.operation)?;
@@ -100,7 +105,7 @@ fn unfinished_id(plan: &Plan, library: &Value, trace: &Trace, id: &OpId) -> Resu
 }
 
 /// Takes each operation that no tool cuts out of its setup. Its features are skipped with why;
-/// a spot drilling's holes are still drilled, so instead of being skipped they are named by one
+/// a ream's holes are still drilled (to size), and a spot drilling's holes are still drilled, so instead of being skipped they are named by one
 /// warning per setup, which says they are drilled without spotting.
 /// The operations after it are numbered again, as after an exclusion.
 fn leave_out_untooled(plan: &mut Plan, trace: &mut Trace) {
@@ -122,7 +127,8 @@ fn leave_out_untooled(plan: &mut Plan, trace: &mut Trace) {
             let left = trace.decide(UNTOOLED, &operation, "removed", &reason, json!({"operation": OpRef::from(id), "features": features}));
             trace.needs(&left, need.as_deref());
             // Spot drilling's holes are still drilled, so they are not skipped: the warning below names them.
-            if id.kind != OpKind::SpotDrill {
+            // Nor are a ream's: they are drilled to size, and the fit not held is warned of (pilot_holes).
+            if !matches!(id.kind, OpKind::SpotDrill | OpKind::Ream) {
                 for feature in features {
                     let skipped = trace.skip(UNTOOLED, feature, reason.clone());
                     trace.needs(&skipped, need.as_deref());
@@ -222,6 +228,20 @@ fn exclude_with(plan: &mut Plan, operation: &str, message: &str, need: Option<&s
             trace.needs(&not_cut, need);
             trace.supersede(id, "covered", &not_cut);
         }
+    }
+    // A ream's holes are still cut, to the drawn size (resolving finds no ream for them and
+    // leaves them so); its fit is what is not held.
+    if let Cut::Ream(ream) = &removed.cut {
+        if let Some(setup) = plan.setups.iter_mut().find(|s| s.id == id.setup) {
+            for op in &mut setup.operations {
+                if let Cut::Holes(hole) = &mut op.cut && hole.features.iter().all(|f| ream.features.contains(f)) && let Some(drawn) = hole.reamed_to.take() {
+                    hole.diameter = drawn;
+                }
+            }
+        }
+        fit_not_held(trace, ream, format!("the ream was refused by the execution engine ({brief})"));
+        supersede_own(trace, removed, &refused);
+        return;
     }
     // Its features say why they were not cut.
     for feature in removed.cut.features().into_iter().flatten() {
@@ -622,6 +642,7 @@ fn resolve_with(plan: &mut Plan, library_data: &Value, trace: &mut Trace) -> Res
     let group = material(plan, library_data, trace);
     let plan_material = plan.material.as_ref().and_then(|m| m["used"].as_str()).map(String::from);
     for setup in &mut plan.setups {
+        pilot_holes(setup, &library, trace)?;
         // Read the setup as it stood before this pass changed any of its operations.
         let view = setup.clone();
         let setup_id = view.id.clone();
@@ -695,6 +716,17 @@ fn resolve_with(plan: &mut Plan, library_data: &Value, trace: &mut Trace) -> Res
                         Some(format!("{} ({}): no thread mill can cut it{reasons}", thread.spec, features()))
                     });
                     (tool, if library.has_taps() { "tool.thread.tap_or_mill" } else { "tool.thread_mill" })
+                }
+                Cut::Ream(ream) => {
+                    let (reamer, why) = library.reamer(ream, top, crate::resources::ream_pilot(&view.operations, ream))?;
+                    considered = why;
+                    let tool = reamer.ok_or_else(|| {
+                        let need = crate::needed::for_operation(op, top, &library, None).ok().flatten().map(|q| q.text);
+                        let text = format!("left out: no {} reamer of ⌀{} ({}); the holes are drilled to size and the fit is not held", ream.fit, warning_number(ream.diameter), features());
+                        needs = need.clone();
+                        Some(match need { Some(need) => format!("{text}: needs {need}"), None => text })
+                    });
+                    (tool, "tool.ream")
                 }
                 Cut::Slot(slot) => {
                     let width = slot.width;
@@ -877,6 +909,92 @@ fn resolve_with(plan: &mut Plan, library_data: &Value, trace: &mut Trace) -> Res
         block_chamfers_without_openings(setup, trace);
     }
     Ok(())
+}
+
+/// Each fitted hole is drilled to the pilot diameter of the reamer that will ream it, when there
+/// is one and the pilot can be cut open at full diameter through the hole: by a drill whose point
+/// has room past the exit, or by an end mill. Otherwise the hole is drilled to the drawn size and
+/// the fit is warned of: with no reamer the ream stays, for the tools to leave out and say which
+/// reamer it needs; with a reamer whose pilot cannot be cut it is taken out here.
+/// Every call starts again from the drawn sizes, so resolving again, or with another library,
+/// decides afresh.
+pub(crate) fn pilot_holes(setup: &mut Setup, library: &Library, trace: &mut Trace) -> Result<(), String> {
+    for op in &mut setup.operations {
+        if let Cut::Holes(hole) = &mut op.cut && let Some(drawn) = hole.reamed_to.take() {
+            hole.diameter = drawn;
+        }
+    }
+    let top = setup.stock.max[2];
+    let subject = format!("{}:ream", setup.id);
+    let reams = setup.operations.iter().filter(|o| o.cut.kind() == OpKind::Ream).count();
+    let mut pilots: Vec<(Vec<String>, f64)> = vec![];
+    let mut dropped: Vec<usize> = vec![];
+    for (index, op) in setup.operations.iter().enumerate() {
+        let Cut::Ream(ream) = &op.cut else { continue };
+        let holes = setup.operations.iter().find_map(|o| match &o.cut {
+            Cut::Holes(h) if !h.features.is_empty() && h.features.iter().all(|f| ream.features.contains(f)) => Some(h),
+            _ => None,
+        });
+        // Its holes are not drilled at all (left out, or excluded): they are skipped already.
+        let Some(holes) = holes else { dropped.push(index); continue };
+        // A supplied reamer is the one the holes are drilled for (resolve then holds it to that
+        // pilot); with more than one ream here, only one naming its operation.
+        let operation = format!("{}-{}-ream", setup.id, index + 1);
+        let supplied = trace.supplied_for("tool.ream", &subject, Some(&operation))
+            .filter(|n| reams == 1 || trace.supplied[*n].get("operation").is_some())
+            .and_then(|n| library.supplied_tool(op, top, &trace.supplied[n]["choice"]).ok()).map(|(tool, _)| tool);
+        let Some(reamer) = supplied.or(library.reamer(ream, top, None)?.0) else {
+            fit_not_held(trace, ream, format!("no {} reamer of that size in the library", ream.fit));
+            continue;
+        };
+        let pilot = num(reamer, "pilot_diameter")?;
+        let mut drilled = holes.clone();
+        drilled.diameter = pilot;
+        let depth = library.drill_depth(&drilled, top);
+        let why = match library.drill(pilot, depth).or_else(|| library.deferred_drill(pilot, depth)) {
+            Some(drill) => {
+                let tip = crate::resources::drill_tip_length(drill)?;
+                match holes.exit_clear_mm.flatten().filter(|_| holes.bottom == "through") {
+                    Some(clear) if clear - crate::resources::EXIT_MARGIN < tip => Some(format!(
+                        "{}'s ⌀{} pilot cannot be drilled to full diameter at the exit: part material {} mm beyond it leaves no room for the {}'s point",
+                        id(reamer), warning_number(pilot), warning_number(clear), id(drill))),
+                    _ => None,
+                }
+            }
+            None if library.bore_mill(pilot).is_some() => None,
+            None => Some(format!("{}'s ⌀{} pilot: no drill or end mill here cuts it", id(reamer), warning_number(pilot))),
+        };
+        match why {
+            Some(why) => {
+                fit_not_held(trace, ream, why);
+                dropped.push(index);
+            }
+            None => pilots.push((ream.features.clone(), pilot)),
+        }
+    }
+    for index in dropped.into_iter().rev() {
+        setup.operations.remove(index);
+    }
+    for op in &mut setup.operations {
+        let Cut::Holes(hole) = &mut op.cut else { continue };
+        let Some((_, pilot)) = pilots.iter().find(|(features, _)| !hole.features.is_empty() && hole.features.iter().all(|f| features.contains(f))) else { continue };
+        hole.reamed_to = Some(hole.diameter);
+        hole.diameter = *pilot;
+    }
+    Ok(())
+}
+
+/// Warns that `ream`'s fit is not held, and why; once for its holes, however often the plan is
+/// resolved.
+fn fit_not_held(trace: &mut Trace, ream: &model::Ream, why: String) {
+    let on = if ream.features.len() == 1 { format!("the ⌀{} hole", warning_number(ream.diameter)) } else { format!("the {} ⌀{} holes", ream.features.len(), warning_number(ream.diameter)) };
+    let prefix = format!("fit {} on ", ream.fit);
+    let features = json!(ream.features);
+    if trace.decisions.iter().any(|d| d["outcome"] == "warning" && d["rule"].as_str().is_some_and(|r| r.starts_with("requirement.not_acted_on@"))
+        && d["features"] == features && d["says"].as_str().is_some_and(|t| t.starts_with(&prefix))) {
+        return;
+    }
+    trace.warn("requirement.not_acted_on", "part", format!("{prefix}{on}: not held: {why}, so they are drilled to the drawn size"), json!({"features": ream.features}));
 }
 
 /// Resolve every opening first, then gate its mouth chamfer on the actual result.
