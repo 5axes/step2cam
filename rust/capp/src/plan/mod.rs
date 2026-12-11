@@ -32,6 +32,7 @@ pub use frame::between_setups;
 pub use mesh::disk_meets_for_test;
 pub(crate) use mesh::mesh_triangles;
 pub use values::{assembly_requirement, display_position, operation_noun, r, show};
+pub(crate) use requirements::listed;
 
 pub const PLAN_FORMAT: &str = "specify-cam-plan";
 
@@ -329,6 +330,7 @@ pub fn build(analysis: &Value, mesh: Option<&Value>, options: &Options) -> Resul
     let fitted = fits(analysis);
     let reamed = reamable(analysis, &fitted, &asked);
     not_acted_on(analysis, &reamed, &mut trace);
+    face_finishes(analysis, &mut trace);
     if mesh.is_none() {
         trace.warn("process.no_mesh_checks", "part", "no mesh: hole approaches and what lies beyond through holes were not checked against the part".to_string(), json!({}));
     }

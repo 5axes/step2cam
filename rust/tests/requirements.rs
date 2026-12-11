@@ -38,7 +38,7 @@ fn stepped_plate_names_each_requirement_not_acted_on() {
     let fit: Vec<&Value> = resolved["decisions"].as_array().unwrap().iter().filter(|d| d["rule"] == "requirement.not_acted_on@1" && d["says"].as_str().unwrap().starts_with("fit H7")).collect();
     assert_eq!(fit.len(), 1, "{fit:?}");
     assert_eq!(fit[0]["features"], json!(["holes:36"]));
-    assert_eq!(fit[0]["says"], "fit H7 on the ⌀10 hole: not held: no H7 reamer of that size in the library, so they are drilled to the drawn size");
+    assert_eq!(fit[0]["says"], "fit H7 on the ⌀10 hole: not held: no H7 reamer of that size in the library, so they are cut to the drawn size");
     // One warning for the position tolerances; the general pattern has none (Specify asks none).
     let position = by_key(&found, "hole.position:holes:36");
     let mut keys: Vec<&str> = position["requirements"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
@@ -112,4 +112,134 @@ fn a_fit_on_a_pattern_names_its_holes() {
     holes.sort_unstable();
     assert_eq!(holes, ["holes:10", "holes:11", "holes:13", "holes:6", "holes:7", "holes:8"]);
     assert!(fits[0]["says"].as_str().unwrap().starts_with("fit H7 on the 6 ⌀"), "{}", fits[0]["says"]);
+}
+
+/// The plate with two face finishes as specify-pmi reads them back from a file's PMI: Ra 1.6 on
+/// the ⌀8 hole's bore (face 9), and Ra 0.8 on the top face (2) and the −X side (0).
+fn face_finishes() -> Value {
+    let mut analysis = fixture("plate.analysis.json");
+    let existing = analysis["existing"].as_array_mut().unwrap();
+    existing.push(json!({"kind": "note", "type": "surface finish", "faces": [9], "number": 101, "text": "√ Ra 1.6", "finish": "Ra 1.6"}));
+    existing.push(json!({"kind": "note", "type": "surface finish", "faces": [2, 0], "number": 102, "text": "√ Ra 0.8", "finish": "Ra 0.8"}));
+    analysis
+}
+
+fn finish_warnings(plan: &Value) -> Vec<String> {
+    plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("surface finish Ra 1.6") || w.starts_with("surface finish Ra 0.8")).map(String::from).collect()
+}
+
+#[test]
+fn face_finishes_in_the_pmi_name_their_holes_and_faces() {
+    let plan = capp::plan::plan(&face_finishes(), None, &Default::default()).unwrap();
+    assert_eq!(finish_warnings(&plan), [
+        "surface finish Ra 1.6 on the ⌀8 hole (face 9): not checked",
+        "surface finish Ra 0.8 on face 2 (+Z plane, 5731 mm²) and face 0 (−X plane, 600 mm²): not checked",
+    ]);
+    let hole = plan["decisions"].as_array().unwrap().iter().find(|d| d["says"].as_str().unwrap().starts_with("surface finish Ra 1.6")).unwrap();
+    assert_eq!(hole["features"], json!(["holes:9"]));
+    assert_eq!(hole["requirements"], json!(["pmi:#101"]));
+}
+
+#[test]
+fn once_the_tools_are_known_a_face_finish_says_what_cuts_its_surfaces() {
+    let plan = capp::plan::plan(&face_finishes(), None, &Default::default()).unwrap();
+    let done = common::finished(&plan, &common::example_tools());
+    let said = [
+        // The example library has no ⌀8 drill: the hole is bored. The top is faced; nothing faces the side.
+        "surface finish Ra 1.6 on the ⌀8 hole (face 9): not checked; the hole is bored with em6",
+        "surface finish Ra 0.8 on face 2 (+Z plane, 5731 mm²) and face 0 (−X plane, 600 mm²): not checked; face 2 is faced in the top setup; no facing, flat or wall pass is planned on face 0",
+    ];
+    assert_eq!(finish_warnings(&done), said);
+    // Finishing again replaces the words, not adds to them.
+    assert_eq!(finish_warnings(&common::finished(&done, &common::example_tools())), said);
+    // The plate's ⌀8 hole is H7: with a ⌀7.8 drill and an 8 H7 reamer it is reamed.
+    let mut tools = common::example_tools();
+    let list = tools["tools"].as_array_mut().unwrap();
+    let mut drill = list.iter().find(|t| t["id"] == "drill6.6").unwrap().clone();
+    drill["id"] = json!("drill7.8");
+    drill["diameter"] = json!(7.8);
+    drill["number"] = json!(11);
+    list.push(drill);
+    list.push(common::example_reamer(8., "H7", 7.8));
+    let reamed = common::finished(&plan, &tools);
+    assert_eq!(finish_warnings(&reamed)[0], "surface finish Ra 1.6 on the ⌀8 hole (face 9): not checked; the hole is reamed with reamer8h7");
+}
+
+#[test]
+fn a_finish_a_question_row_answers_is_not_warned_of_twice() {
+    let mut analysis = fixture("plate.analysis.json");
+    let mut row = analysis["table"]["rows"].as_array().unwrap().iter().find(|r| r["id"] == "part.surface_finish").cloned().unwrap();
+    analysis["existing"].as_array_mut().unwrap().push(json!({"kind": "note", "type": "surface finish", "faces": [2], "number": 103, "finish": "Ra 3.2"}));
+    row["requirements"] = json!([{"number": "#103"}]);
+    let rows = analysis["table"]["rows"].as_array_mut().unwrap();
+    let at = rows.iter().position(|r| r["id"] == "part.surface_finish").unwrap();
+    rows[at] = row;
+    let plan = capp::plan::plan(&analysis, None, &Default::default()).unwrap();
+    assert!(!plan["warnings"].to_string().contains("on face 2"), "{}", plan["warnings"]);
+}
+
+/// The stepped plate with face finishes that test the wording: holes finished differently, part
+/// of a two-face hole, a rounded corner, the outside walls and an inclined face.
+fn stepped_finishes() -> (Value, Value) {
+    let mut analysis = fixture("synthetic/stepped-plate.analysis.json");
+    let existing = analysis["existing"].as_array_mut().unwrap();
+    for (number, faces) in [(201, json!([16, 36, 45, 17])), (202, json!([48])), (203, json!([2])), (204, json!([0, 33])), (205, json!([10]))] {
+        existing.push(json!({"kind": "note", "type": "surface finish", "faces": faces, "number": number, "text": "√ Ra 6.3", "finish": "Ra 6.3"}));
+    }
+    (analysis, fixture("synthetic/stepped-plate.mesh.json"))
+}
+
+fn stepped_said(analysis: &Value, mesh: &Value) -> Vec<String> {
+    let plan = capp::plan::plan(analysis, Some(mesh), &Default::default()).unwrap();
+    let done = common::finished(&plan, &common::example_tools());
+    done["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("surface finish Ra 6.3")).map(String::from).collect()
+}
+
+#[test]
+fn every_face_a_finish_is_on_is_accounted_for() {
+    let (analysis, mesh) = stepped_finishes();
+    assert_eq!(stepped_said(&analysis, &mesh), [
+        // Holes finished by different tools are grouped by tool, and named by size.
+        "surface finish Ra 6.3 on 4 holes (faces 16, 17, 36 and 45): not checked; the 2 ⌀4.4 holes and the ⌀3.3 hole are bored with em3; the ⌀10 hole is bored with em6",
+        // One face of a two-face side hole: the hole is left out with the example tools.
+        "surface finish Ra 6.3 on face 48 (part of the ⌀2.5 hole): not checked; face 48's hole is not cut",
+        "surface finish Ra 6.3 on face 2: not checked; face 2 is not a hole or a plane, so what cuts it is not worked out",
+        "surface finish Ra 6.3 on face 0 (−X plane, 600 mm²) and face 33 (+X plane, 600 mm²): not checked; face 0 is finished with the outside wall in the top setup; face 33 is finished with the outside wall in the top setup",
+        "surface finish Ra 6.3 on face 10 (inclined plane, 98 mm²): not checked; no facing, flat or wall pass is planned on face 10",
+    ]);
+}
+
+#[test]
+fn a_face_without_plane_data_is_read_from_its_direction_and_centroid() {
+    // specify leaves `plane` out when it cannot measure the face; `direction` and `centroid` are always there.
+    let (mut analysis, mesh) = stepped_finishes();
+    for face in analysis["faces"].as_array_mut().unwrap() {
+        face.as_object_mut().unwrap().remove("plane");
+    }
+    let said = stepped_said(&analysis, &mesh);
+    assert!(said.contains(&"surface finish Ra 6.3 on face 0 (−X plane, 600 mm²) and face 33 (+X plane, 600 mm²): not checked; face 0 is finished with the outside wall in the top setup; face 33 is finished with the outside wall in the top setup".to_string()), "{said:#?}");
+}
+
+#[test]
+fn a_tapped_hole_s_finish_names_the_tap() {
+    let mut analysis = common::tapped(json!({"hole.function:holes:12": "tapped:M5"}), fixture("plate.analysis.json"));
+    analysis["existing"].as_array_mut().unwrap().push(json!({"kind": "note", "type": "surface finish", "faces": [12], "number": 103, "finish": "Ra 6.3"}));
+    let plan = capp::plan::plan(&analysis, None, &Default::default()).unwrap();
+    let mut tools = common::example_tools();
+    tools["tools"].as_array_mut().unwrap().push(common::example_tap(5., 0.8, 3.));
+    let done = common::finished(&plan, &tools);
+    let said: Vec<&str> = done["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("surface finish Ra 6.3")).collect();
+    assert_eq!(said, ["surface finish Ra 6.3 on the ⌀4.2 hole (face 12): not checked; the hole is threaded with tap"]);
+}
+
+#[test]
+fn a_plan_with_face_finishes_matches_the_plan_schema() {
+    let schema: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../schemas/plan-1.schema.json")).unwrap()).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let (analysis, mesh) = stepped_finishes();
+    let plan = capp::plan::plan(&analysis, Some(&mesh), &Default::default()).unwrap();
+    for doc in [&plan, &common::finished(&plan, &common::example_tools())] {
+        let errors: Vec<String> = validator.iter_errors(doc).map(|e| format!("{e} at {}", e.instance_path())).take(5).collect();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
 }
